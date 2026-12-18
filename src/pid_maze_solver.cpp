@@ -14,6 +14,8 @@
 
 using namespace std::chrono_literals;
 
+enum class State { TURN, MOVE };
+
 class PIDMazeSolver : public rclcpp::Node {
 public:
   PIDMazeSolver(int scene_number)
@@ -26,19 +28,25 @@ public:
     scan_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
         "/scan", 10, std::bind(&PIDMazeSolver::scan_callback, this, std::placeholders::_1));
     timer_ = create_wall_timer(100ms, std::bind(&PIDMazeSolver::control_loop, this));
-    RCLCPP_INFO(get_logger(), "PID maze solver started: scene = %d, %zu waypoints",
-                scene_number_, waypoints_.size());
+    RCLCPP_INFO(get_logger(),
+                "PID maze solver started: scene = %d, %zu waypoints | distance PID Kp = %.2f, "
+                "Ki = %.2f, Kd = %.2f, max %.2f m/s | turn PID Kp = %.2f, Ki = %.2f, Kd = %.2f, "
+                "max %.2f rad/s",
+                scene_number_, waypoints_.size(), kp_dist_, ki_dist_, kd_dist_, max_speed_,
+                kp_turn_, ki_turn_, kd_turn_, max_turn_speed_);
   }
 
 private:
   void SelectWaypoints() {
     switch (scene_number_) {
     case 1:
-      waypoints_ = {{0.332, 0.0, 0.0},    {0.201, 0.0, -0.830},  {1.158, 0.058, -0.638},
-                    {0.465, 0.0, 1.490},  {0.540, 0.0, 1.470},   {0.0, -0.427, 0.011},
+      waypoints_ = {{0.332, 0.0, 0.0},    {0.201, 0.0, -0.830},  {1.158, 0.008, -0.638},
+                    {0.415, 0.0, 1.490},  {0.540, 0.0, 1.470},   {0.0, -0.477, 0.011},
                     {0.590, 0.0, 0.0},    {0.0, -0.515, 0.0},    {0.858, 0.075, 0.0},
                     {0.477, 0.0, 1.617},  {-0.009, 0.320, 0.0},  {0.516, -0.012, 0.021},
-                    {0.363, -0.039, -0.764}, {0.697, 0.0, 0.774}};
+                    {0.363, -0.039, -0.764}, {0.697, 0.0, 0.774}, {0.0, 0.0, 3.127}};
+      max_speed_ = 0.5;
+      max_turn_speed_ = 1.5;
       break;
     default:
       RCLCPP_ERROR(get_logger(), "Invalid Scene Number: %d", scene_number_);
@@ -72,7 +80,7 @@ private:
       int i = static_cast<int>(std::round((laser_angle - scan_->angle_min) / scan_->angle_increment));
       i = std::clamp(i, 0, n - 1);
       const double r = scan_->ranges[i];
-      if (std::isfinite(r) && r >= scan_->range_min) {
+      if (std::isfinite(r) && r >= std::max(static_cast<double>(scan_->range_min), self_min_)) {
         closest = std::min(closest, r);
       }
     }
@@ -83,13 +91,188 @@ private:
     if (!odom_received_ || !scan_) {
       return;
     }
-    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
-                         "x = %.3f, y = %.3f, yaw = %.3f | front = %.3f, left = %.3f, "
-                         "back = %.3f, right = %.3f",
-                         x_, y_, yaw_, sector_min(0.0, sector_half_width_),
-                         sector_min(M_PI / 2, sector_half_width_),
-                         sector_min(M_PI, sector_half_width_),
-                         sector_min(-M_PI / 2, sector_half_width_));
+
+    if (index_ >= waypoints_.size()) {
+      geometry_msgs::msg::Twist stop;
+      cmd_vel_pub_->publish(stop);
+      RCLCPP_INFO(get_logger(), "All %zu waypoints done, final x = %.3f, y = %.3f, yaw = %.3f",
+                  waypoints_.size(), x_, y_, yaw_);
+      timer_->cancel();
+      rclcpp::shutdown();
+      return;
+    }
+
+    if (!segment_started_) {
+      start_turn();
+    }
+
+    if (state_ == State::TURN) {
+      turn_step();
+    } else {
+      move_step();
+    }
+  }
+
+  void start_turn() {
+    if (index_ == 0) {
+      target_x_ = x_;
+      target_y_ = y_;
+      target_yaw_ = yaw_;
+    }
+    const double dphi = waypoints_[index_][2];
+    target_yaw_ = normalize(target_yaw_ + dphi);
+    integral_ = 0.0;
+    prev_error_ = normalize(target_yaw_ - yaw_);
+    reached_ = false;
+    pause_ticks_ = 0;
+    segment_start_time_ = now();
+    state_ = State::TURN;
+    segment_started_ = true;
+    RCLCPP_INFO(get_logger(), "Waypoint %zu: TURN by %.3f -> target yaw = %.3f", index_ + 1,
+                dphi, target_yaw_);
+  }
+
+  void start_move() {
+    const double dx = waypoints_[index_][0];
+    const double dy = waypoints_[index_][1];
+    target_x_ += std::cos(target_yaw_) * dx - std::sin(target_yaw_) * dy;
+    target_y_ += std::sin(target_yaw_) * dx + std::cos(target_yaw_) * dy;
+    integral_ = 0.0;
+    prev_error_ = std::hypot(target_x_ - x_, target_y_ - y_);
+    reached_ = false;
+    stopped_early_ = false;
+    pause_ticks_ = 0;
+    segment_start_time_ = now();
+    state_ = State::MOVE;
+    RCLCPP_INFO(get_logger(), "Waypoint %zu: MOVE dx = %.3f, dy = %.3f -> target x = %.3f, y = %.3f",
+                index_ + 1, dx, dy, target_x_, target_y_);
+  }
+
+  void turn_step() {
+    const double error = normalize(target_yaw_ - yaw_);
+
+    if (!reached_ && std::abs(error) < turn_tolerance_) {
+      reached_ = true;
+      RCLCPP_INFO(get_logger(), "Turned waypoint %zu in %.1f s: yaw error = %.3f", index_ + 1,
+                  (now() - segment_start_time_).seconds(), error);
+    }
+
+    integral_ += dt_ * error;
+    integral_ = std::clamp(integral_, -integral_max_, integral_max_);
+    const double derivative = (error - prev_error_) / dt_;
+    prev_error_ = error;
+    double turn_speed = kp_turn_ * error + ki_turn_ * integral_ + kd_turn_ * derivative;
+    turn_speed = std::clamp(turn_speed, -max_turn_speed_, max_turn_speed_);
+
+    geometry_msgs::msg::Twist cmd;
+    cmd.angular.z = turn_speed;
+    cmd_vel_pub_->publish(cmd);
+
+    if (reached_) {
+      pause_ticks_++;
+      if (pause_ticks_ >= pause_ticks_max_) {
+        start_move();
+      }
+    }
+  }
+
+  void finish_pause(double distance) {
+    pause_ticks_++;
+    if (pause_ticks_ >= pause_ticks_max_) {
+      RCLCPP_INFO(get_logger(), "Waypoint %zu settled: distance left = %.3f", index_ + 1,
+                  distance);
+      index_++;
+      segment_started_ = false;
+    }
+  }
+
+  void move_step() {
+    const double ex = target_x_ - x_;
+    const double ey = target_y_ - y_;
+    const double distance = std::hypot(ex, ey);
+    const double yaw_error = normalize(target_yaw_ - yaw_);
+
+    if (stopped_early_) {
+      geometry_msgs::msg::Twist stop;
+      cmd_vel_pub_->publish(stop);
+      finish_pause(distance);
+      return;
+    }
+
+    if (!reached_ && distance < distance_tolerance_) {
+      reached_ = true;
+      RCLCPP_INFO(get_logger(),
+                  "Reached waypoint %zu in %.1f s: distance left = %.3f, yaw error = %.3f",
+                  index_ + 1, (now() - segment_start_time_).seconds(), distance, yaw_error);
+    }
+
+    integral_ += dt_ * distance;
+    integral_ = std::min(integral_, integral_max_);
+    const double derivative = (distance - prev_error_) / dt_;
+    prev_error_ = distance;
+    double speed = kp_dist_ * distance + ki_dist_ * integral_ + kd_dist_ * derivative;
+    speed = std::clamp(speed, 0.0, max_speed_);
+
+    geometry_msgs::msg::Twist cmd;
+    if (distance > 1e-6) {
+      const double ex_robot = std::cos(yaw_) * ex + std::sin(yaw_) * ey;
+      const double ey_robot = -std::sin(yaw_) * ex + std::cos(yaw_) * ey;
+      cmd.linear.x = speed * ex_robot / distance;
+      cmd.linear.y = speed * ey_robot / distance;
+
+      if (!reached_ && distance < goal_zone_) {
+        const double move_angle = std::atan2(ey_robot, ex_robot);
+        const double ahead = sector_min(move_angle, ahead_half_width_);
+        if (ahead < wall_stop_) {
+          reached_ = true;
+          stopped_early_ = true;
+          RCLCPP_INFO(get_logger(),
+                      "Stopped early on waypoint %zu in %.1f s: wall ahead = %.3f, distance "
+                      "left = %.3f, yaw error = %.3f",
+                      index_ + 1, (now() - segment_start_time_).seconds(), ahead, distance,
+                      yaw_error);
+          target_x_ = x_;
+          target_y_ = y_;
+          geometry_msgs::msg::Twist stop;
+          cmd_vel_pub_->publish(stop);
+          finish_pause(0.0);
+          return;
+        }
+      }
+    }
+
+    const double front = sector_min(0.0, wall_half_width_);
+    const double left = sector_min(M_PI / 2, wall_half_width_);
+    const double back = sector_min(M_PI, wall_half_width_);
+    const double right = sector_min(-M_PI / 2, wall_half_width_);
+    double push_x = k_wall_ * (std::max(0.0, wall_safe_ - back) - std::max(0.0, wall_safe_ - front));
+    double push_y = k_wall_ * (std::max(0.0, wall_safe_ - right) - std::max(0.0, wall_safe_ - left));
+    push_x = std::clamp(push_x, -max_push_, max_push_);
+    push_y = std::clamp(push_y, -max_push_, max_push_);
+    const double move_speed = std::hypot(cmd.linear.x, cmd.linear.y);
+    if (move_speed > 1e-6) {
+      const double ux = cmd.linear.x / move_speed;
+      const double uy = cmd.linear.y / move_speed;
+      const double along = push_x * ux + push_y * uy;
+      push_x -= along * ux;
+      push_y -= along * uy;
+    }
+    cmd.linear.x += push_x;
+    cmd.linear.y += push_y;
+
+    cmd.angular.z = std::clamp(kp_yaw_ * yaw_error, -max_yaw_rate_, max_yaw_rate_);
+    cmd_vel_pub_->publish(cmd);
+
+    if (std::hypot(push_x, push_y) > 0.001) {
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
+                           "Wall push on waypoint %zu: front = %.3f, left = %.3f, back = %.3f, "
+                           "right = %.3f -> push x = %.3f, y = %.3f",
+                           index_ + 1, front, left, back, right, push_x, push_y);
+    }
+
+    if (reached_) {
+      finish_pause(distance);
+    }
   }
 
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
@@ -105,9 +288,47 @@ private:
   sensor_msgs::msg::LaserScan::SharedPtr scan_;
 
   std::vector<std::vector<double>> waypoints_;
+  size_t index_ = 0;
+  State state_ = State::TURN;
+  bool segment_started_ = false;
+  bool reached_ = false;
+  bool stopped_early_ = false;
+  int pause_ticks_ = 0;
+  const int pause_ticks_max_ = 10;
+  rclcpp::Time segment_start_time_;
+  double target_x_ = 0.0;
+  double target_y_ = 0.0;
+  double target_yaw_ = 0.0;
+
+  const double kp_dist_ = 1.5;
+  const double ki_dist_ = 0.1;
+  const double kd_dist_ = 0.4;
+  double max_speed_ = 0.5;
+  const double distance_tolerance_ = 0.01;
+
+  const double kp_turn_ = 1.5;
+  const double ki_turn_ = 0.1;
+  const double kd_turn_ = 0.4;
+  double max_turn_speed_ = 1.5;
+  const double turn_tolerance_ = 0.01;
+
+  const double kp_yaw_ = 1.0;
+  const double max_yaw_rate_ = 0.5;
+
+  const double dt_ = 0.1;
+  const double integral_max_ = 0.5;
+  double integral_ = 0.0;
+  double prev_error_ = 0.0;
 
   const double laser_yaw_ = M_PI;
-  const double sector_half_width_ = 0.17;
+  const double wall_safe_ = 0.22;
+  const double wall_half_width_ = 0.8;
+  const double k_wall_ = 3.0;
+  const double max_push_ = 0.15;
+  const double self_min_ = 0.18;
+  const double wall_stop_ = 0.20;
+  const double ahead_half_width_ = 0.5;
+  const double goal_zone_ = 0.15;
 };
 
 int main(int argc, char **argv) {
