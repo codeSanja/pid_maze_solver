@@ -85,11 +85,17 @@ private:
     case 3:
       max_speed_ = 0.5;
       max_turn_speed_ = 1.5;
+      self_min_ = 0.18;
+      self_range_ = 0.0;
       break;
     case 2:
     case 4:
       max_speed_ = 0.3;
       max_turn_speed_ = 0.5;
+      self_min_ = 0.0;
+      self_angle_ = -2.99;
+      self_half_width_ = 0.10;
+      self_range_ = 0.25;
       break;
     default:
       break;
@@ -123,7 +129,9 @@ private:
       int i = static_cast<int>(std::round((laser_angle - scan_->angle_min) / scan_->angle_increment));
       i = std::clamp(i, 0, n - 1);
       const double r = scan_->ranges[i];
-      if (std::isfinite(r) && r >= std::max(static_cast<double>(scan_->range_min), self_min_)) {
+      const bool self_ray = r < self_range_ && std::abs(normalize(a - self_angle_)) < self_half_width_;
+      if (std::isfinite(r) && !self_ray &&
+          r >= std::max(static_cast<double>(scan_->range_min), self_min_)) {
         closest = std::min(closest, r);
       }
     }
@@ -368,7 +376,10 @@ private:
   const double wall_half_width_ = 0.8;
   const double k_wall_ = 3.0;
   const double max_push_ = 0.15;
-  const double self_min_ = 0.18;
+  double self_min_ = 0.18;
+  double self_angle_ = 0.0;
+  double self_half_width_ = 0.0;
+  double self_range_ = 0.0;
   const double wall_stop_ = 0.20;
   const double ahead_half_width_ = 0.5;
   const double goal_zone_ = 0.15;
