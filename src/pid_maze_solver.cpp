@@ -54,6 +54,12 @@ private:
     case 2:
       waypoint_file_name = "waypoints_real.yaml";
       break;
+    case 3:
+      waypoint_file_name = "reverse_waypoints_sim.yaml";
+      break;
+    case 4:
+      waypoint_file_name = "reverse_waypoints_real.yaml";
+      break;
     default:
       RCLCPP_ERROR(get_logger(), "Invalid Scene Number: %d", scene_number_);
     }
@@ -76,10 +82,12 @@ private:
   void SelectSpeeds() {
     switch (scene_number_) {
     case 1:
+    case 3:
       max_speed_ = 0.5;
       max_turn_speed_ = 1.5;
       break;
     case 2:
+    case 4:
       max_speed_ = 0.3;
       max_turn_speed_ = 0.5;
       break;
