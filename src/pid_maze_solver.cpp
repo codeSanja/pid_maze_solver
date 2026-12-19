@@ -87,6 +87,7 @@ private:
       max_turn_speed_ = 1.5;
       self_min_ = 0.18;
       self_range_ = 0.0;
+      slow_min_ = 1.0;
       break;
     case 2:
     case 4:
@@ -96,6 +97,7 @@ private:
       self_angle_ = -2.99;
       self_half_width_ = 0.10;
       self_range_ = 0.25;
+      slow_min_ = 0.3;
       break;
     default:
       break;
@@ -250,6 +252,13 @@ private:
       return;
     }
 
+    const double front = sector_min(0.0, wall_half_width_);
+    const double left = sector_min(M_PI / 2, wall_half_width_);
+    const double back = sector_min(M_PI, wall_half_width_);
+    const double right = sector_min(-M_PI / 2, wall_half_width_);
+    const double closest = std::min({front, left, back, right});
+    const double slow = std::clamp((closest - wall_hit_) / (wall_safe_ - wall_hit_), slow_min_, 1.0);
+
     if (!reached_ && distance < distance_tolerance_) {
       reached_ = true;
       RCLCPP_INFO(get_logger(),
@@ -262,7 +271,7 @@ private:
     const double derivative = (distance - prev_error_) / dt_;
     prev_error_ = distance;
     double speed = kp_dist_ * distance + ki_dist_ * integral_ + kd_dist_ * derivative;
-    speed = std::clamp(speed, 0.0, max_speed_);
+    speed = std::clamp(speed, 0.0, max_speed_) * slow;
 
     geometry_msgs::msg::Twist cmd;
     if (distance > 1e-6) {
@@ -292,10 +301,6 @@ private:
       }
     }
 
-    const double front = sector_min(0.0, wall_half_width_);
-    const double left = sector_min(M_PI / 2, wall_half_width_);
-    const double back = sector_min(M_PI, wall_half_width_);
-    const double right = sector_min(-M_PI / 2, wall_half_width_);
     double push_x = k_wall_ * (std::max(0.0, wall_safe_ - back) - std::max(0.0, wall_safe_ - front));
     double push_y = k_wall_ * (std::max(0.0, wall_safe_ - right) - std::max(0.0, wall_safe_ - left));
     push_x = std::clamp(push_x, -max_push_, max_push_);
@@ -317,8 +322,8 @@ private:
     if (std::hypot(push_x, push_y) > 0.001) {
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
                            "Wall push on waypoint %zu: front = %.3f, left = %.3f, back = %.3f, "
-                           "right = %.3f -> push x = %.3f, y = %.3f",
-                           index_ + 1, front, left, back, right, push_x, push_y);
+                           "right = %.3f -> push x = %.3f, y = %.3f, slow = %.2f",
+                           index_ + 1, front, left, back, right, push_x, push_y, slow);
     }
 
     if (reached_) {
@@ -380,6 +385,8 @@ private:
   double self_angle_ = 0.0;
   double self_half_width_ = 0.0;
   double self_range_ = 0.0;
+  double slow_min_ = 1.0;
+  const double wall_hit_ = 0.15;
   const double wall_stop_ = 0.20;
   const double ahead_half_width_ = 0.5;
   const double goal_zone_ = 0.15;
