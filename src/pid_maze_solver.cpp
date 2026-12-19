@@ -2,15 +2,19 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
+#include <string>
 #include <vector>
 
+#include "ament_index_cpp/get_package_share_directory.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "tf2/LinearMath/Matrix3x3.h"
 #include "tf2/LinearMath/Quaternion.h"
+#include "yaml-cpp/yaml.h"
 
 using namespace std::chrono_literals;
 
@@ -20,7 +24,8 @@ class PIDMazeSolver : public rclcpp::Node {
 public:
   PIDMazeSolver(int scene_number)
       : Node("pid_maze_solver_node"), scene_number_(scene_number) {
-    SelectWaypoints();
+    waypoints_ = readWaypointsYAML();
+    SelectSpeeds();
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         "/odometry/filtered", 10,
@@ -37,19 +42,49 @@ public:
   }
 
 private:
-  void SelectWaypoints() {
+  std::vector<std::vector<double>> readWaypointsYAML() {
+    std::vector<std::vector<double>> waypoints;
+    std::string package_share_directory =
+        ament_index_cpp::get_package_share_directory("pid_maze_solver");
+    std::string waypoint_file_name = "";
     switch (scene_number_) {
     case 1:
-      waypoints_ = {{0.332, 0.0, 0.0},    {0.201, 0.0, -0.830},  {1.158, 0.008, -0.638},
-                    {0.415, 0.0, 1.490},  {0.540, 0.0, 1.470},   {0.0, -0.477, 0.011},
-                    {0.590, 0.0, 0.0},    {0.0, -0.515, 0.0},    {0.858, 0.075, 0.0},
-                    {0.477, 0.0, 1.617},  {-0.009, 0.320, 0.0},  {0.516, -0.012, 0.021},
-                    {0.363, -0.039, -0.764}, {0.697, 0.0, 0.774}, {0.0, 0.0, 3.127}};
-      max_speed_ = 0.5;
-      max_turn_speed_ = 1.5;
+      waypoint_file_name = "waypoints_sim.yaml";
+      break;
+    case 2:
+      waypoint_file_name = "waypoints_real.yaml";
       break;
     default:
       RCLCPP_ERROR(get_logger(), "Invalid Scene Number: %d", scene_number_);
+    }
+    RCLCPP_INFO(get_logger(), "Waypoint file loaded: %s", waypoint_file_name.c_str());
+    std::string yaml_file_path = package_share_directory + "/waypoints/" + waypoint_file_name;
+
+    try {
+      YAML::Node config = YAML::LoadFile(yaml_file_path);
+      if (config["waypoints"]) {
+        for (const auto &wp : config["waypoints"]) {
+          waypoints.push_back({wp[0].as<double>(), wp[1].as<double>(), wp[2].as<double>()});
+        }
+      }
+    } catch (const YAML::Exception &e) {
+      RCLCPP_ERROR(get_logger(), "Failed to load YAML file: %s", e.what());
+    }
+    return waypoints;
+  }
+
+  void SelectSpeeds() {
+    switch (scene_number_) {
+    case 1:
+      max_speed_ = 0.5;
+      max_turn_speed_ = 1.5;
+      break;
+    case 2:
+      max_speed_ = 0.3;
+      max_turn_speed_ = 0.5;
+      break;
+    default:
+      break;
     }
   }
 
